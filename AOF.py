@@ -150,11 +150,16 @@ def parse_evidence(raw: str) -> dict:
     return out
 
 
-def parse_csv(text: str, min_risk: int | None) -> list[list]:
-    rows = []
+def parse_csv(text, min_risk=None):
+    """Return (rows_to_export, number_of_rows_in_the_downloaded_file).
+
+    No rows are dropped unless --min-risk is given on the command line.
+    """
+    rows, raw_count = [], 0
     for rec in csv.DictReader(io.StringIO(text)):
+        raw_count += 1
         try:
-            risk = int(rec.get("Risk") or 0)
+            risk = int(float(rec.get("Risk") or 0))
         except ValueError:
             risk = 0
         if min_risk is not None and risk < min_risk:
@@ -167,7 +172,7 @@ def parse_csv(text: str, min_risk: int | None) -> list[list]:
             ev["RulesTriggered"], ev["Mitigations"], evidence_raw,
         ])
     rows.sort(key=lambda r: r[1], reverse=True)  # highest risk first
-    return rows
+    return rows, raw_count
 
 
 # --------------------------------------------------------------------------- #
@@ -200,13 +205,14 @@ def write_summary(wb: Workbook, summary: list[list], min_risk):
     ws.append(["Generated (UTC)", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")])
     ws.append(["Risk filter", f">= {min_risk}" if min_risk is not None else "None (all rows)"])
     ws.append([])
-    header = ["Sheet", "Fusion path", "Description", "IPs exported", "Risk 65+", "Recently validated", "Status"]
+    header = ["Sheet", "Fusion path", "Description", "Rows in RF file", "IPs exported",
+              "Risk 65+", "Risk below 65", "Lowest Risk", "Highest Risk", "Recently validated", "Status"]
     ws.append(header)
     for cell in ws[ws.max_row]:
         cell.font, cell.fill = HEADER_FONT, HEADER_FILL
     for row in summary:
         ws.append(row)
-    for idx, width in enumerate([24, 55, 70, 13, 10, 18, 40], start=1):
+    for idx, width in enumerate([24, 55, 70, 15, 13, 10, 14, 12, 12, 18, 40], start=1):
         ws.column_dimensions[get_column_letter(idx)].width = width
 
 
@@ -219,7 +225,8 @@ def main():
                         default=f"RF_AOF_RiskLists_{datetime.now():%Y%m%d_%H%M}.xlsx",
                         help="Output .xlsx file name")
     parser.add_argument("--min-risk", type=int, default=None,
-                        help="Only keep IPs with Risk >= this value (e.g. 65)")
+                        help="OPTIONAL filter: only keep IPs with Risk >= this value. "
+                             "Default: no filter, every IP in the file is exported.")
     parser.add_argument("--save-csv", action="store_true",
                         help="Also save the raw CSV files next to the workbook")
     args = parser.parse_args()
@@ -252,16 +259,24 @@ def main():
             if args.save_csv:
                 with open(os.path.basename(path), "w", encoding="utf-8", newline="") as f:
                     f.write(text)
-            rows = parse_csv(text, args.min_risk)
+            rows, raw_count = parse_csv(text, args.min_risk)
             write_sheet(wb, sheet, rows)
-            high = sum(1 for r in rows if r[1] >= 65)
+            risks = [r[1] for r in rows]
+            high = sum(1 for x in risks if x >= 65)
+            low = len(risks) - high
+            lo, hi = (min(risks), max(risks)) if risks else ("", "")
             recent = sum(1 for r in rows if r[4] == "Yes")
-            summary.append([sheet, path, desc, len(rows), high, recent, "OK"])
-            print(f"    {len(rows):,} IPs -> sheet '{sheet}' (Risk 65+: {high:,})")
+            summary.append([sheet, path, desc, raw_count, len(rows), high, low, lo, hi, recent, "OK"])
+            print(f"    RF file contained {raw_count:,} rows -> exported {len(rows):,} IPs "
+                  f"to sheet '{sheet}'")
+            print(f"    Risk range {lo}-{hi} | Risk 65+: {high:,} | Risk below 65: {low:,}")
+            if args.min_risk is None and risks and lo >= 65:
+                print("    NOTE: the file Recorded Future returned contains only Risk 65+ IPs;"
+                      " this script did not filter anything. Run with --save-csv to keep the raw file.")
         except RuntimeError as exc:
             print(f"    ERROR: {exc}")
             write_sheet(wb, sheet, [])
-            summary.append([sheet, path, desc, 0, 0, 0, f"FAILED: {exc}"])
+            summary.append([sheet, path, desc, 0, 0, 0, 0, "", "", 0, f"FAILED: {exc}"])
 
     write_summary(wb, summary, args.min_risk)
     wb.save(args.output)
