@@ -17,6 +17,21 @@ Usage:
     RF_API_KEY=xxxx python rf_aof_risklists.py       # read key from env var
 """
 
+# =========================================================================== #
+#  USER CONFIGURATION - fill these in before running
+# =========================================================================== #
+# Your Recorded Future API token (needs access to Fusion files).
+# Leave empty ("") to be prompted at runtime or to use the RF_API_KEY env var.
+RF_API_KEY = ""
+
+# Path to your CA certificate / bundle file (.pem or .crt) used for SSL verification,
+# e.g. a corporate proxy root CA.  Examples:
+#   Windows: r"C:\certs\company_root_ca.pem"
+#   Linux/Mac: "/etc/ssl/certs/company_root_ca.pem"
+# Leave empty ("") to use the default system/certifi CA bundle.
+SSL_CERT_PATH = ""
+# =========================================================================== #
+
 import argparse
 import csv
 import io
@@ -78,6 +93,10 @@ def download_list(session: requests.Session, path: str, retries: int = 3) -> str
             resp.raise_for_status()
             # utf-8-sig strips a BOM if present
             return resp.content.decode("utf-8-sig", errors="replace")
+        except requests.exceptions.SSLError as exc:
+            raise SystemExit(
+                "ERROR: SSL verification failed. Check that SSL_CERT_PATH at the top of the "
+                f"script points to the correct CA certificate (.pem/.crt).\nDetails: {exc}")
         except (requests.ConnectionError, requests.Timeout, requests.HTTPError) as exc:
             if attempt == retries:
                 raise RuntimeError(f"Failed after {retries} attempts: {exc}") from exc
@@ -205,11 +224,19 @@ def main():
                         help="Also save the raw CSV files next to the workbook")
     args = parser.parse_args()
 
-    api_key = os.environ.get("RF_API_KEY") or getpass("Enter your Recorded Future API key: ").strip()
+    api_key = (RF_API_KEY.strip() or os.environ.get("RF_API_KEY", "").strip()
+               or getpass("Enter your Recorded Future API key: ").strip())
     if not api_key:
         sys.exit("ERROR: No API key entered.")
 
     session = requests.Session()
+    cert_path = SSL_CERT_PATH.strip()
+    if cert_path:
+        cert_path = os.path.expanduser(cert_path)
+        if not os.path.isfile(cert_path):
+            sys.exit(f"ERROR: SSL certificate file not found: {cert_path}")
+        session.verify = cert_path
+        print(f"[i] Using SSL certificate: {cert_path}")
     session.headers.update({
         "X-RFToken": api_key,
         "Accept": "text/csv, */*",
